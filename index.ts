@@ -352,6 +352,7 @@ class PostgresConnector extends AdminForthBaseConnector implements IAdminForthDa
             } else if (filter.operator == AdminForthFilterOperators.EQ && filter.value === null) {
                 operator = 'IS';
                 placeholder = 'NULL';
+                field = `"${field}"`
             } else {
                 field = `"${field}"`
             }
