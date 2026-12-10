@@ -4,6 +4,9 @@
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
   "homepage": "https://adminforth.dev/docs/tutorial/Plugins/connector-postgres/",
   "publishConfig": {
     "access": "public"
@@ -24,16 +27,16 @@
   "license": "MIT",
   "description": "AI agent plugin for AdminForth with tool-based workflows and persistent chat sessions",
   "devDependencies": {
-    "@types/node": "latest",
-    "@types/pg": "^8.6.5",
-    "adminforth": "^4.7.3",
-    "semantic-release": "^24.2.1",
+    "@types/node": "^22.20.7",
+    "@types/pg": "^8.23.1",
+    "adminforth": "^4.28.3",
+    "semantic-release": "^25.0.9",
     "semantic-release-slack-bot": "^4.0.2",
-    "typescript": "^5.7.3"
+    "typescript": "^7.0.2"
   },
   "dependencies": {
-    "dayjs": "^1.11.21",
-    "pg": "^8.21.0"
+    "dayjs": "^1.11.23",
+    "pg": "^8.23.1"
   },
   "release": {
     "plugins": [
