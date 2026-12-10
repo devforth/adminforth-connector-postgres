@@ -4,6 +4,8 @@ import { AdminForthDataTypes, AdminForthFilterOperators, AdminForthSortDirection
 import pkg from 'pg';
 import { afLogger, dbLogger, checkIfFieldIsInsideResourceColumns } from 'adminforth';
 
+const PLACEHOLDER_RE = /\$\?/g;
+
 const { Pool } = pkg;
 const { Client, types } = pkg;
 
@@ -413,7 +415,9 @@ class PostgresConnector extends AdminForthBaseConnector implements IAdminForthDa
     } {
         let where = filters.subFilters.length ? `WHERE ${this.getFilterString(resource, filters)}` : '';
         const filterValues = filters.subFilters.length ? this.getFilterParams(filters) : [];
-        filterValues.forEach((_, i) => where = where.replace('$?', `$${i + 1}`));
+        // one pass: a replace per value rescans the whole SQL, quadratic for a large IN list
+        let paramIndex = 0;
+        where = where.replace(PLACEHOLDER_RE, () => `$${++paramIndex}`);
         return {
             sql: where,
             paramsCount: filterValues.length + 1,
