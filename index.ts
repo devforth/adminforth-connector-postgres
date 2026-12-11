@@ -403,9 +403,8 @@ class PostgresConnector extends AdminForthBaseConnector implements IAdminForthDa
         }
 
         // filter is a AndOrFilter
-        return (filter as IAdminForthAndOrFilter).subFilters.reduce((params: any[], f: IAdminForthSingleFilter | IAdminForthAndOrFilter) => {
-            return params.concat(this.getFilterParams(f));
-        }, []);
+        // flatMap, not reduce with concat: concat copies the whole accumulator per subfilter, quadratic for an OR of many ids
+        return (filter as IAdminForthAndOrFilter).subFilters.flatMap((f) => this.getFilterParams(f));
     }
 
     whereClauseAndValues(resource: AdminForthResource, filters: IAdminForthAndOrFilter): {
