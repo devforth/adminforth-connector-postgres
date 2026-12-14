@@ -7,9 +7,9 @@ import { afLogger, dbLogger, checkIfFieldIsInsideResourceColumns } from 'adminfo
 const PLACEHOLDER_RE = /\$\?/g;
 
 // pg_catalog.format_type() names; serial columns are reported as their integer type
-const INTEGER_PG_TYPES = ['integer', 'bigint', 'smallint'];
+const INTEGER_PG_TYPES = ['integer', 'smallint'];
 // columns LIKE/ILIKE can run on without a cast to text
-const TEXT_UNDERLINE_TYPES = ['varchar', 'text'];
+const TEXT_UNDERLINE_TYPES = ['varchar', 'text', 'citext'];
 
 const { Pool } = pkg;
 const { Client, types } = pkg;
@@ -184,8 +184,14 @@ class PostgresConnector extends AdminForthBaseConnector implements IAdminForthDa
             const baseType = row.type.toLowerCase();
             const isPgArray = baseType.endsWith('[]');
             const normalizedBaseType = isPgArray ? baseType.slice(0, -2) : baseType;
-            if (INTEGER_PG_TYPES.includes(normalizedBaseType)) {
+            // arrays of integers stay unknown: their values are JS arrays, not numbers
+            if (!isPgArray && INTEGER_PG_TYPES.includes(normalizedBaseType)) {
                 field.type = AdminForthDataTypes.INTEGER;
+                field._underlineType = 'int';
+
+            } else if (!isPgArray && normalizedBaseType == 'bigint') {
+                // pg returns bigint as string and JS numbers round values beyond 2^53 (e.g. snowflake ids)
+                field.type = AdminForthDataTypes.STRING;
                 field._underlineType = 'int';
 
             } else if (normalizedBaseType.includes('float') || normalizedBaseType.includes('double')) {
@@ -209,6 +215,10 @@ class PostgresConnector extends AdminForthBaseConnector implements IAdminForthDa
             } else if (normalizedBaseType == 'text') {
                 field.type = AdminForthDataTypes.TEXT;
                 field._underlineType = 'text';
+
+            } else if (normalizedBaseType == 'citext') {
+                field.type = AdminForthDataTypes.TEXT;
+                field._underlineType = 'citext';
 
             } else if (normalizedBaseType.includes('decimal(') || normalizedBaseType.includes('numeric(')) {
                 field.type = AdminForthDataTypes.DECIMAL;
@@ -301,8 +311,11 @@ class PostgresConnector extends AdminForthBaseConnector implements IAdminForthDa
             if (!value) {
                 return null;
             }
-            if (field._underlineType == 'timestamp' || field._underlineType == 'int') {
+            if (field._underlineType == 'timestamp') {
                 return dayjs(value);
+            } else if (field._underlineType == 'int') {
+                // checkUnique validates the already converted unix seconds again
+                return typeof value == 'number' ? value : dayjs(value).unix();
             } else if (field._underlineType == 'varchar') {
                 return dayjs(value).toISOString();
             }

@@ -29,7 +29,7 @@
   "devDependencies": {
     "@types/node": "^22.20.7",
     "@types/pg": "^8.23.1",
-    "adminforth": "^4.28.3",
+    "adminforth": "^4.28.16",
     "semantic-release": "^25.0.9",
     "semantic-release-slack-bot": "^4.0.2",
     "typescript": "^7.0.2"
@@ -64,6 +64,6 @@
     }
   ],
   "peerDependencies": {
-    "adminforth": "^4.7.3"
+    "adminforth": "^4.28.13"
   }
 }
