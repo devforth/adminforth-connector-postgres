@@ -6,6 +6,11 @@ import { afLogger, dbLogger, checkIfFieldIsInsideResourceColumns } from 'adminfo
 
 const PLACEHOLDER_RE = /\$\?/g;
 
+// pg_catalog.format_type() names; serial columns are reported as their integer type
+const INTEGER_PG_TYPES = ['integer', 'bigint', 'smallint'];
+// columns LIKE/ILIKE can run on without a cast to text
+const TEXT_UNDERLINE_TYPES = ['varchar', 'text'];
+
 const { Pool } = pkg;
 const { Client, types } = pkg;
 
@@ -179,7 +184,7 @@ class PostgresConnector extends AdminForthBaseConnector implements IAdminForthDa
             const baseType = row.type.toLowerCase();
             const isPgArray = baseType.endsWith('[]');
             const normalizedBaseType = isPgArray ? baseType.slice(0, -2) : baseType;
-            if (normalizedBaseType == 'int') {
+            if (INTEGER_PG_TYPES.includes(normalizedBaseType)) {
                 field.type = AdminForthDataTypes.INTEGER;
                 field._underlineType = 'int';
 
@@ -345,7 +350,7 @@ class PostgresConnector extends AdminForthBaseConnector implements IAdminForthDa
                 placeholder = `(${filter.value.map(() => placeholder).join(', ')})`;
             }
 
-            if ((fieldData._underlineType == 'uuid' || fieldData._underlineType == 'json' || fieldData._isPgArray) &&
+            if ((fieldData._isPgArray || !TEXT_UNDERLINE_TYPES.includes(fieldData._underlineType)) &&
                 (filter.operator == AdminForthFilterOperators.ILIKE || filter.operator == AdminForthFilterOperators.LIKE)
             ) {
                 field = `cast("${field}" as text)`
