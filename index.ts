@@ -1,15 +1,30 @@
 import dayjs from 'dayjs';
-import { AdminForthResource, IAdminForthSingleFilter, IAdminForthAndOrFilter, IAdminForthDataSourceConnector, AdminForthConfig, IAggregationRule, IGroupByRule, IGroupByDateTrunc, IGroupByField, AdminForthResourceColumn } from 'adminforth';
-import { AdminForthDataTypes, AdminForthFilterOperators, AdminForthSortDirections, AdminForthBaseConnector} from 'adminforth';
+import { AdminForthResource, IAdminForthAndOrFilter, IAdminForthDataSourceConnector, AdminForthConfig, IAggregationRule, IGroupByRule, IGroupByDateTrunc, IGroupByField, AdminForthResourceColumn, SqlDialect } from 'adminforth';
+import { AdminForthDataTypes, AdminForthSortDirections, AdminForthBaseConnector, compileSqlFilter } from 'adminforth';
 import pkg from 'pg';
 import { afLogger, dbLogger, checkIfFieldIsInsideResourceColumns } from 'adminforth';
-
-const PLACEHOLDER_RE = /\$\?/g;
 
 // pg_catalog.format_type() names; serial columns are reported as their integer type
 const INTEGER_PG_TYPES = ['integer', 'smallint'];
 // columns LIKE/ILIKE can run on without a cast to text
 const TEXT_UNDERLINE_TYPES = ['varchar', 'text', 'citext'];
+
+const quote = (name: string) => `"${name.replaceAll('"', '""')}"`;
+
+const likeOperand = (field: string, column: any) =>
+    column._isPgArray || !TEXT_UNDERLINE_TYPES.includes(column._underlineType) ? `cast(${field} as text)` : field;
+
+const dialect: SqlDialect = {
+    placeholder: (index) => `$${index + 1}`,
+    quoteIdentifier: quote,
+    like: (field, pattern, column) => `${likeOperand(field, column)} LIKE ${pattern} ESCAPE E'\\\\'`,
+    ilike: (field, pattern, column) => `${likeOperand(field, column)} ILIKE ${pattern} ESCAPE E'\\\\'`,
+    // node-pg sends untyped params, so ARRAY[$1] would be text[]; unnest gives each item the element type
+    containsAny: (field, items, column) => (column as any)._isPgArray
+        ? `EXISTS (SELECT 1 FROM unnest(${field}) AS af_item(v) WHERE af_item.v IN (${items.join(', ')}))`
+        // jsonb_array_elements_text fails on JSON null, objects and scalars, so they count as having no items
+        : `EXISTS (SELECT 1 FROM jsonb_array_elements_text(CASE WHEN jsonb_typeof(${field}::jsonb) = 'array' THEN ${field}::jsonb ELSE '[]'::jsonb END) AS af_item(v) WHERE af_item.v IN (${items.join(', ')}))`,
+};
 
 const { Pool } = pkg;
 const { Client, types } = pkg;
@@ -26,6 +41,8 @@ class PostgresConnector extends AdminForthBaseConnector implements IAdminForthDa
 
     // connector builds WHERE clause from pkValues, so resources with composite primary key are supported 
     supportsCompositePrimaryKey = true;
+
+    filterCapabilities = { contract: 1 as const, rightField: true, insecureRawSQL: true, arrayMembership: true };
 
     /**
      * Returns [column, value] pairs identifying single record.
@@ -67,23 +84,6 @@ class PostgresConnector extends AdminForthBaseConnector implements IAdminForthDa
         }
     }
 
-    OperatorsMap = {
-        [AdminForthFilterOperators.EQ]: '=',
-        [AdminForthFilterOperators.NE]: 'IS DISTINCT FROM',
-        [AdminForthFilterOperators.GT]: '>',
-        [AdminForthFilterOperators.LT]: '<',
-        [AdminForthFilterOperators.GTE]: '>=',
-        [AdminForthFilterOperators.LTE]: '<=',
-        [AdminForthFilterOperators.LIKE]: 'LIKE',
-        [AdminForthFilterOperators.ILIKE]: 'ILIKE',
-        [AdminForthFilterOperators.IN]: 'IN',
-        [AdminForthFilterOperators.NIN]: 'NOT IN',
-        [AdminForthFilterOperators.AND]: 'AND',
-        [AdminForthFilterOperators.OR]: 'OR',
-        [AdminForthFilterOperators.IS_EMPTY]: 'IS NULL',
-        [AdminForthFilterOperators.IS_NOT_EMPTY]: 'IS NOT NULL',
-    };
-
     SortDirectionsMap = {
         [AdminForthSortDirections.asc]: 'ASC',
         [AdminForthSortDirections.desc]: 'DESC',
@@ -104,7 +104,7 @@ class PostgresConnector extends AdminForthBaseConnector implements IAdminForthDa
             FROM information_schema.columns
             WHERE table_name = $1 AND table_schema = 'public';
         `, [tableName]);
-        const sampleRowRes = await this.client.query(`SELECT * FROM ${tableName} ORDER BY ctid DESC LIMIT 1`);
+        const sampleRowRes = await this.client.query(`SELECT * FROM ${quote(tableName)} ORDER BY ctid DESC LIMIT 1`);
         const sampleRow = sampleRowRes.rows[0] ?? {};
         return res.rows.map((row: { column_name: string }) => ({ name: row.column_name, sampleValue: sampleRow[row.column_name] }));
       }
@@ -312,7 +312,7 @@ class PostgresConnector extends AdminForthBaseConnector implements IAdminForthDa
                 return null;
             }
             if (field._underlineType == 'timestamp') {
-                return dayjs(value);
+                return dayjs(value).toISOString();
             } else if (field._underlineType == 'int') {
                 // checkUnique validates the already converted unix seconds again
                 return typeof value == 'number' ? value : dayjs(value).unix();
@@ -342,104 +342,16 @@ class PostgresConnector extends AdminForthBaseConnector implements IAdminForthDa
         return value;
     }
 
-    getFilterString(resource: AdminForthResource, filter: IAdminForthSingleFilter | IAdminForthAndOrFilter): string {
-        if ((filter as IAdminForthSingleFilter).field) {
-            // Field-to-field comparison support
-            if ((filter as IAdminForthSingleFilter).rightField) {
-                const left = `"${(filter as IAdminForthSingleFilter).field}"`;
-                const right = `"${(filter as IAdminForthSingleFilter).rightField}"`;
-                const operator = this.OperatorsMap[filter.operator as keyof typeof this.OperatorsMap] as string;
-                return `${left} ${operator} ${right}`;
-            }
-            let placeholder = '$?';
-            let field = (filter as IAdminForthSingleFilter).field;
-            const fieldData = resource.dataSourceColumns.find((col) => col.name == field) as any;
-            let operator = this.OperatorsMap[filter.operator as keyof typeof this.OperatorsMap] as string;
-            
-            // Handle IS_EMPTY and IS_NOT_EMPTY operators
-            if (filter.operator == AdminForthFilterOperators.IS_EMPTY || filter.operator == AdminForthFilterOperators.IS_NOT_EMPTY) {
-                return `"${field}" ${operator}`;
-            } else if (filter.operator == AdminForthFilterOperators.IN || filter.operator == AdminForthFilterOperators.NIN) {
-                placeholder = `(${filter.value.map(() => placeholder).join(', ')})`;
-            }
-
-            if ((fieldData._isPgArray || !TEXT_UNDERLINE_TYPES.includes(fieldData._underlineType)) &&
-                (filter.operator == AdminForthFilterOperators.ILIKE || filter.operator == AdminForthFilterOperators.LIKE)
-            ) {
-                field = `cast("${field}" as text)`
-            } else if (filter.operator == AdminForthFilterOperators.EQ && filter.value === null) {
-                operator = 'IS';
-                placeholder = 'NULL';
-                field = `"${field}"`
-            } else {
-                field = `"${field}"`
-            }
-            return `${field} ${operator} ${placeholder}`;
-        }
-
-        // filter is a single insecure raw sql
-        if ((filter as IAdminForthSingleFilter).insecureRawSQL) {
-            return (filter as IAdminForthSingleFilter).insecureRawSQL as string;
-        }
-
-        // filter is a AndOr filter
-        return (filter as IAdminForthAndOrFilter).subFilters.map((f) => {
-            if ((f as IAdminForthSingleFilter).field || (f as IAdminForthSingleFilter).insecureRawSQL) {
-                // subFilter is a Single filter
-                return this.getFilterString(resource, f);
-            }
-
-            // subFilter is a AndOr filter - add parentheses
-            return `(${this.getFilterString(resource, f)})`;
-        }).join(` ${this.OperatorsMap[filter.operator as keyof typeof this.OperatorsMap] as string} `);
-    }
-
-    getFilterParams(filter: IAdminForthSingleFilter | IAdminForthAndOrFilter): any[] {
-        if ((filter as IAdminForthSingleFilter).field) {
-            if ((filter as IAdminForthSingleFilter).rightField) {
-                // No params for field-to-field comparisons
-                return [];
-            }
-            // filter is a Single filter
-            
-            // Handle IS_EMPTY and IS_NOT_EMPTY operators - no params needed
-            if (filter.operator == AdminForthFilterOperators.IS_EMPTY || filter.operator == AdminForthFilterOperators.IS_NOT_EMPTY) {
-                return [];
-            } else if (filter.operator == AdminForthFilterOperators.LIKE || filter.operator == AdminForthFilterOperators.ILIKE) {
-                return [`%${filter.value}%`];
-            } else if (filter.operator == AdminForthFilterOperators.IN || filter.operator == AdminForthFilterOperators.NIN) {
-                return filter.value;
-            } else if (filter.operator == AdminForthFilterOperators.EQ && filter.value === null) {
-                return [];
-            } else {
-                return [(filter as IAdminForthSingleFilter).value];
-            }
-        }
-
-        // filter is a single insecure raw sql
-        if ((filter as IAdminForthSingleFilter).insecureRawSQL) {
-            return [];
-        }
-
-        // filter is a AndOrFilter
-        // flatMap, not reduce with concat: concat copies the whole accumulator per subfilter, quadratic for an OR of many ids
-        return (filter as IAdminForthAndOrFilter).subFilters.flatMap((f) => this.getFilterParams(f));
-    }
-
     whereClauseAndValues(resource: AdminForthResource, filters: IAdminForthAndOrFilter): {
         sql: string,
         paramsCount: number,
         values: any[],
     } {
-        let where = filters.subFilters.length ? `WHERE ${this.getFilterString(resource, filters)}` : '';
-        const filterValues = filters.subFilters.length ? this.getFilterParams(filters) : [];
-        // one pass: a replace per value rescans the whole SQL, quadratic for a large IN list
-        let paramIndex = 0;
-        where = where.replace(PLACEHOLDER_RE, () => `$${++paramIndex}`);
+        const { sql, params } = compileSqlFilter(filters, resource, dialect);
         return {
-            sql: where,
-            paramsCount: filterValues.length + 1,
-            values: filterValues,
+            sql: `WHERE ${sql}`,
+            paramsCount: params.length + 1,
+            values: params,
         };
     }
 
@@ -463,32 +375,32 @@ class PostgresConnector extends AdminForthBaseConnector implements IAdminForthDa
             const col = resource.dataSourceColumns.find(c => c.name === g.field);
             const hasTZ = (col as any)?._baseTypeDebug?.includes('with time zone');
             const innerExpr = hasTZ
-                ? `"${g.field}" AT TIME ZONE '${tz}'`
-                : `"${g.field}" AT TIME ZONE 'UTC' AT TIME ZONE '${tz}'`;
+                ? `${quote(g.field)} AT TIME ZONE '${tz}'`
+                : `${quote(g.field)} AT TIME ZONE 'UTC' AT TIME ZONE '${tz}'`;
             const fieldExpr = `DATE_TRUNC('${g.truncation}', ${innerExpr})`;
             groupExpr = `TO_CHAR(${fieldExpr}, 'YYYY-MM-DD')`;
           } else {
             const g = groupByRule as IGroupByField;
-            groupExpr = `"${g.field}"`;
+            groupExpr = quote(g.field);
           }
           groupExprs.push(groupExpr);
-          selectParts.push(`${groupExpr} AS "${this.getGroupByResultAlias(groupByRule, index, groupByRules.length)}"`);
+          selectParts.push(`${groupExpr} AS ${quote(this.getGroupByResultAlias(groupByRule, index, groupByRules.length))}`);
         }
 
         for (const [alias, rule] of Object.entries(aggregations)) {
             switch (rule.operation) {
-                case 'sum': selectParts.push(`SUM("${rule.field}") AS "${alias}"`); break;
-                case 'count': selectParts.push(`COUNT(*) AS "${alias}"`); break;
-                case 'count_distinct': selectParts.push(`COUNT(DISTINCT "${rule.field}") AS "${alias}"`); break;
-                case 'avg': selectParts.push(`AVG("${rule.field}") AS "${alias}"`); break;
-                case 'min': selectParts.push(`MIN("${rule.field}") AS "${alias}"`); break;
-                case 'max': selectParts.push(`MAX("${rule.field}") AS "${alias}"`); break;
-                case 'median': selectParts.push(`PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY "${rule.field}") AS "${alias}"`); break;
+                case 'sum': selectParts.push(`SUM(${quote(rule.field!)}) AS ${quote(alias)}`); break;
+                case 'count': selectParts.push(`COUNT(*) AS ${quote(alias)}`); break;
+                case 'count_distinct': selectParts.push(`COUNT(DISTINCT ${quote(rule.field!)}) AS ${quote(alias)}`); break;
+                case 'avg': selectParts.push(`AVG(${quote(rule.field!)}) AS ${quote(alias)}`); break;
+                case 'min': selectParts.push(`MIN(${quote(rule.field!)}) AS ${quote(alias)}`); break;
+                case 'max': selectParts.push(`MAX(${quote(rule.field!)}) AS ${quote(alias)}`); break;
+                case 'median': selectParts.push(`PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY ${quote(rule.field!)}) AS ${quote(alias)}`); break;
             }
         }
 
         const { sql: where, values: filterValues } = this.whereClauseAndValues(resource, filters);
-        let query = `SELECT ${selectParts.join(', ')} FROM "${tableName}" ${where}`;
+        let query = `SELECT ${selectParts.join(', ')} FROM ${quote(tableName)} ${where}`;
 
         if (groupExprs.length) {
             query += ` GROUP BY ${groupExprs.join(', ')} ORDER BY ${groupExprs.join(', ')} ASC`;
@@ -507,7 +419,7 @@ class PostgresConnector extends AdminForthBaseConnector implements IAdminForthDa
         filters: IAdminForthAndOrFilter;
         columns?: Array<{ name: string }>;
     }): Promise<any[]> {
-        const selectedColumns = (columns ?? resource.dataSourceColumns).map((col: { name: string }) => `"${col.name}"`).join(', ');
+        const selectedColumns = (columns ?? resource.dataSourceColumns).map((col: { name: string }) => quote(col.name)).join(', ');
         const tableName = resource.table;
 
         const { sql: where, paramsCount, values: filterValues } = this.whereClauseAndValues(resource, filters);
@@ -518,8 +430,8 @@ class PostgresConnector extends AdminForthBaseConnector implements IAdminForthDa
 
         const limitOffset = `LIMIT $${paramsCount} OFFSET $${paramsCount + 1}`;
         const d = [...filterValues, limit, offset];
-        const orderBy = sort.length ? `ORDER BY ${sort.map((s: any) => `"${s.field}" ${this.SortDirectionsMap[s.direction as keyof typeof this.SortDirectionsMap]}`).join(', ')}` : '';
-        const selectQuery = `SELECT ${selectedColumns} FROM "${tableName}" ${where} ${orderBy} ${limitOffset}`;
+        const orderBy = sort.length ? `ORDER BY ${sort.map((s: any) => `${quote(s.field)} ${this.SortDirectionsMap[s.direction as keyof typeof this.SortDirectionsMap]}`).join(', ')}` : '';
+        const selectQuery = `SELECT ${selectedColumns} FROM ${quote(tableName)} ${where} ${orderBy} ${limitOffset}`;
         dbLogger.trace(`🪲📜 PG Q: ${selectQuery}, params: ${JSON.stringify(d)}`);
         const stmt = await this.client.query(selectQuery, d);
         const rows = stmt.rows as QueryRow[];
@@ -545,7 +457,7 @@ class PostgresConnector extends AdminForthBaseConnector implements IAdminForthDa
             normalizedFilters = filterValidation.normalizedFilters as IAdminForthAndOrFilter;
         }
         const { sql: where, values: filterValues } = this.whereClauseAndValues(resource, normalizedFilters);
-        const q = `SELECT COUNT(*) FROM "${tableName}" ${where}`;
+        const q = `SELECT COUNT(*) FROM ${quote(tableName)} ${where}`;
         dbLogger.trace(`🪲📜 PG Q: ${q}, values: ${JSON.stringify(filterValues)}`);
         const stmt = await this.client.query(q, filterValues);
         return +stmt.rows[0].count;
@@ -555,7 +467,7 @@ class PostgresConnector extends AdminForthBaseConnector implements IAdminForthDa
         const tableName = resource.table;
         const result: Record<string, { min: any; max: any }> = {};
         await Promise.all(columns.map(async (col: { name: string }) => {
-            const q = `SELECT MIN("${col.name}") as min, MAX("${col.name}") as max FROM "${tableName}"`;
+            const q = `SELECT MIN(${quote(col.name)}) as min, MAX(${quote(col.name)}) as max FROM ${quote(tableName)}`;
             dbLogger.trace(`🪲📜 PG Q: ${q}`);
             const stmt = await this.client.query(q);
             const { min, max } = stmt.rows[0];
@@ -579,11 +491,11 @@ class PostgresConnector extends AdminForthBaseConnector implements IAdminForthDa
         const placeholders = columns.map((_, i) => `$${i + 1}`).join(', ');
         const values = columns.map((colName) => record[colName]);
         for (let i = 0; i < columns.length; i++) {
-            columns[i] = `"${columns[i]}"`;
+            columns[i] = quote(columns[i]);
         }
         const primaryKeys = this.getPrimaryKeys(resource);
-        const returning = primaryKeys.map((pk) => `"${pk}"`).join(', ');
-        const q = `INSERT INTO "${tableName}" (${columns.join(', ')}) VALUES (${placeholders}) RETURNING ${returning}`;
+        const returning = primaryKeys.map((pk) => quote(pk)).join(', ');
+        const q = `INSERT INTO ${quote(tableName)} (${columns.join(', ')}) VALUES (${placeholders}) RETURNING ${returning}`;
         dbLogger.trace(`🪲📜 PG Q: ${q}, values: ${JSON.stringify(values)}`);
         const ret = await this.client.query(q, values);
         // for composite primary key base connector builds record id from all returned key columns itself
@@ -593,20 +505,20 @@ class PostgresConnector extends AdminForthBaseConnector implements IAdminForthDa
     async updateRecordOriginalValues({ resource, recordId, newValues, pkValues }: { resource: AdminForthResource; recordId: any; newValues: Record<string, any>; pkValues?: Record<string, any> }) {
         const pkEntries = this.pkEntries(resource, recordId, pkValues);
         const values = [...Object.values(newValues), ...pkEntries.map(([, value]) => value)];
-        const columnsWithPlaceholders = Object.keys(newValues).map((col, i) => `"${col}" = $${i + 1}`).join(', ');
+        const columnsWithPlaceholders = Object.keys(newValues).map((col, i) => `${quote(col)} = $${i + 1}`).join(', ');
         const whereClause = pkEntries
-            .map(([col], i) => `"${col}" = $${Object.keys(newValues).length + i + 1}`)
+            .map(([col], i) => `${quote(col)} = $${Object.keys(newValues).length + i + 1}`)
             .join(' AND ');
-        const q = `UPDATE "${resource.table}" SET ${columnsWithPlaceholders} WHERE ${whereClause}`;
+        const q = `UPDATE ${quote(resource.table)} SET ${columnsWithPlaceholders} WHERE ${whereClause}`;
         dbLogger.trace(`🪲📜 PG Q: ${q}, values: ${JSON.stringify(values)}`);
         await this.client.query(q, values);
     }
 
     async deleteRecord({ resource, recordId, pkValues }: { resource: AdminForthResource; recordId: any; pkValues?: Record<string, any> }): Promise<boolean> {
         const pkEntries = this.pkEntries(resource, recordId, pkValues);
-        const whereClause = pkEntries.map(([col], i) => `"${col}" = $${i + 1}`).join(' AND ');
+        const whereClause = pkEntries.map(([col], i) => `${quote(col)} = $${i + 1}`).join(' AND ');
         const values = pkEntries.map(([, value]) => value);
-        const q = `DELETE FROM "${resource.table}" WHERE ${whereClause}`;
+        const q = `DELETE FROM ${quote(resource.table)} WHERE ${whereClause}`;
         dbLogger.trace(`🪲📜 PG Q: ${q}, values: ${JSON.stringify(values)}`);
         const res = await this.client.query(q, values);
         return res.rowCount > 0;
@@ -620,11 +532,11 @@ class PostgresConnector extends AdminForthBaseConnector implements IAdminForthDa
         const values: any[] = [];
         const whereClause = recordIds.map((recordId) => {
             const pkEntries = this.pkEntries(resource, recordId);
-            const condition = pkEntries.map(([col], i) => `"${col}" = $${values.length + i + 1}`).join(' AND ');
+            const condition = pkEntries.map(([col], i) => `${quote(col)} = $${values.length + i + 1}`).join(' AND ');
             values.push(...pkEntries.map(([, value]) => value));
             return `(${condition})`;
         }).join(' OR ');
-        const query = `DELETE FROM "${resource.table}" WHERE ${whereClause}`;
+        const query = `DELETE FROM ${quote(resource.table)} WHERE ${whereClause}`;
         dbLogger.trace(`🪲📜 PG Q: ${query}, values: ${JSON.stringify(values)}`);
         const res = await this.client.query(query, values);
         return res.rowCount ?? 0;
