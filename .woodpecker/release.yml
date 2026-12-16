@@ -5,6 +5,14 @@ clone:
       partial: false
       depth: 5
 
+services:
+  postgres:
+    image: postgres:18-alpine
+    when:
+      - event: [push, pull_request]
+    environment:
+      POSTGRES_PASSWORD: test
+
 steps:
   init-secrets:
     when:
@@ -15,6 +23,18 @@ steps:
         from_secret: VAULT_TOKEN
     commands:
       - infisical export --domain https://vault.devforth.io/api --format=dotenv-export --env="prod" > /woodpecker/deploy.vault.env
+
+  test:
+    image: node:24-bookworm
+    when:
+      - event: [push, pull_request]
+    environment:
+      POSTGRES_TEST_URL: postgres://postgres:test@postgres:5432/postgres
+    commands:
+      - corepack enable
+      - corepack install --global pnpm@11.24.0
+      - pnpm install
+      - pnpm test
 
   build:
     image: node:24-bookworm
