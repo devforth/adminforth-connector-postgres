@@ -8,6 +8,10 @@
     "node": ">=22"
   },
   "homepage": "https://adminforth.dev/docs/tutorial/Plugins/connector-postgres/",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/devforth/adminforth-connector-postgres.git"
+  },
   "publishConfig": {
     "access": "public"
   },
