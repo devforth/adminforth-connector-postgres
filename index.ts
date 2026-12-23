@@ -54,7 +54,7 @@ class PostgresConnector extends AdminForthBaseConnector implements IAdminForthDa
             }
         } else {
             try {
-                await this.client.connect();
+                (await this.client.connect()).release();
                 this.client.on('error', async (err: Error) => {
                     afLogger.error(`Postgres error: ${err.message} ${err.stack}`);
                     this.client.end();
@@ -331,7 +331,7 @@ class PostgresConnector extends AdminForthBaseConnector implements IAdminForthDa
             }
             return JSON.stringify(value);
         } else if (field.type == AdminForthDataTypes.BOOLEAN) {
-            return value === null ? null : (value ? true : false);
+            return value === null ? null : field._underlineType == 'int' ? Number(!!value) : !!value;
         } else if (field.type == AdminForthDataTypes.JSON) {
             if (field._underlineType == 'json') {
                 return typeof value === 'string' || value === null ? value : JSON.stringify(value);
