@@ -133,8 +133,8 @@ class PostgresConnector extends AdminForthBaseConnector implements IAdminForthDa
             SELECT 1
             FROM pg_constraint
             WHERE contype = 'f'
-                AND confrelid = ($2 || '.' || $1)::regclass
-                AND conrelid = ($2 || '.' || $3)::regclass
+                AND confrelid = format('%I.%I', $2::text, $1::text)::regclass
+                AND conrelid = format('%I.%I', $2::text, $3::text)::regclass
                 AND confdeltype = 'c'
             LIMIT 1
                     `,
@@ -157,7 +157,7 @@ class PostgresConnector extends AdminForthBaseConnector implements IAdminForthDa
         SELECT
             a.attname AS name,
             pg_catalog.format_type(a.atttypid, a.atttypmod) AS type,
-            a.attnotnull AS notnull,
+            a.attnotnull AND COALESCE(to_jsonb(a)->>'attidentity', '') = '' AS notnull,
             COALESCE(pg_get_expr(d.adbin, d.adrelid), '') AS dflt_value,
             CASE
                 WHEN ct.contype = 'p' THEN 1
@@ -235,7 +235,7 @@ class PostgresConnector extends AdminForthBaseConnector implements IAdminForthDa
                 field.type = AdminForthDataTypes.DATE;
                 field._underlineType = 'timestamp';
             } else if (normalizedBaseType.includes('date') || normalizedBaseType.includes('time')) {
-                field.type = AdminForthDataTypes.DATETIME;
+                field.type = /^time\b/.test(normalizedBaseType) ? AdminForthDataTypes.TIME : AdminForthDataTypes.DATETIME;
                 field._underlineType = 'timestamp';
             } else if (normalizedBaseType == 'json' || normalizedBaseType == 'jsonb') {
                 field.type = AdminForthDataTypes.JSON;
@@ -263,9 +263,9 @@ class PostgresConnector extends AdminForthBaseConnector implements IAdminForthDa
             if (field._underlineType == 'timestamp') {
                 if (typeof value == 'string') {
                     const normalizedValue = value.includes(' ') ? `${value.replace(' ', 'T')}Z` : value;
-                    return dayjs(normalizedValue).toISOString();
+                    return dayjs(normalizedValue).isValid() ? dayjs(normalizedValue).toISOString() : value;
                 }
-                return dayjs(value).toISOString();
+                return dayjs(value).isValid() ? dayjs(value).toISOString() : String(value);
             } else if (field._underlineType == 'int') {
                 return dayjs.unix(+value).toISOString();
             } else if (field._underlineType == 'varchar') {
@@ -336,7 +336,7 @@ class PostgresConnector extends AdminForthBaseConnector implements IAdminForthDa
             if (field._underlineType == 'json') {
                 return typeof value === 'string' || value === null ? value : JSON.stringify(value);
             } else {
-                return JSON.stringify(value);
+                return value === null ? null : JSON.stringify(value);
             }
         }
         return value;
@@ -462,7 +462,7 @@ class PostgresConnector extends AdminForthBaseConnector implements IAdminForthDa
             const tz = g.timezone ?? 'UTC';
             const col = resource.dataSourceColumns.find(c => c.name === g.field);
             const hasTZ = (col as any)?._baseTypeDebug?.includes('with time zone');
-            const innerExpr = hasTZ
+            const innerExpr = (col as any)?._baseTypeDebug === 'date' ? `"${g.field}"::timestamp` : hasTZ
                 ? `"${g.field}" AT TIME ZONE '${tz}'`
                 : `"${g.field}" AT TIME ZONE 'UTC' AT TIME ZONE '${tz}'`;
             const fieldExpr = `DATE_TRUNC('${g.truncation}', ${innerExpr})`;
