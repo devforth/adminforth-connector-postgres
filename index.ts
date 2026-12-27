@@ -22,6 +22,15 @@ types.setTypeParser(1082, (val) => val); // DATE
 type QueryRow = Record<string, any>;
 
 
+function isJsonText(item: string): boolean {
+    try {
+        JSON.parse(item);
+        return true;
+    } catch {
+        return false;
+    }
+}
+
 class PostgresConnector extends AdminForthBaseConnector implements IAdminForthDataSourceConnector {
 
     // connector builds WHERE clause from pkValues, so resources with composite primary key are supported 
@@ -319,6 +328,11 @@ class PostgresConnector extends AdminForthBaseConnector implements IAdminForthDa
             } else if (field._underlineType == 'varchar') {
                 return dayjs(value).toISOString();
             }
+        } else if (field.type == AdminForthDataTypes.JSON && field._isPgArray && Array.isArray(value)) {
+            // the items of a json[] or jsonb[] column are JSON texts, a list with isArray can already consist of such texts
+            const isNumeric = [AdminForthDataTypes.INTEGER, AdminForthDataTypes.FLOAT, AdminForthDataTypes.DECIMAL, AdminForthDataTypes.BOOLEAN].includes(field.isArray?.itemType);
+            const asIs = field._underlineType != 'json' || (field.isArray?.enabled && (isNumeric || value.flat(Infinity).every((item) => typeof item != 'string' || isJsonText(item))));
+            return asIs ? value : value.map((item) => item === null ? null : JSON.stringify(item));
         } else if (field.isArray?.enabled) {
             if (value === null || value === undefined) {
                 return null;
@@ -333,9 +347,7 @@ class PostgresConnector extends AdminForthBaseConnector implements IAdminForthDa
         } else if (field.type == AdminForthDataTypes.BOOLEAN) {
             return value === null ? null : field._underlineType == 'int' ? Number(!!value) : !!value;
         } else if (field.type == AdminForthDataTypes.JSON) {
-            if (field._isPgArray && field._underlineType == 'json' && Array.isArray(value)) {
-                return value.map((item) => item === null ? null : JSON.stringify(item));
-            } else if (field._underlineType == 'json') {
+            if (field._underlineType == 'json') {
                 return typeof value === 'string' || value === null ? value : JSON.stringify(value);
             } else {
                 return value === null ? null : JSON.stringify(value);
