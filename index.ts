@@ -333,7 +333,9 @@ class PostgresConnector extends AdminForthBaseConnector implements IAdminForthDa
         } else if (field.type == AdminForthDataTypes.BOOLEAN) {
             return value === null ? null : field._underlineType == 'int' ? Number(!!value) : !!value;
         } else if (field.type == AdminForthDataTypes.JSON) {
-            if (field._underlineType == 'json') {
+            if (field._isPgArray && field._underlineType == 'json' && Array.isArray(value)) {
+                return value.map((item) => item === null ? null : JSON.stringify(item));
+            } else if (field._underlineType == 'json') {
                 return typeof value === 'string' || value === null ? value : JSON.stringify(value);
             } else {
                 return value === null ? null : JSON.stringify(value);
