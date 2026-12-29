@@ -16,5 +16,5 @@
       "monaco-editor/*": ["./custom/node_modules/monaco-editor/*"]
     }
   },
-  "exclude": ["node_modules", "dist"]
+  "exclude": ["node_modules", "dist", "test"]
 }
