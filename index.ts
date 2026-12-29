@@ -3,6 +3,7 @@ import { AdminForthResource, IAdminForthSingleFilter, IAdminForthAndOrFilter, IA
 import { AdminForthDataTypes, AdminForthFilterOperators, AdminForthSortDirections, AdminForthBaseConnector} from 'adminforth';
 import pkg from 'pg';
 import { afLogger, dbLogger, checkIfFieldIsInsideResourceColumns } from 'adminforth';
+import type { SqlDialect } from 'adminforth';
 
 const PLACEHOLDER_RE = /\$\?/g;
 
@@ -31,7 +32,23 @@ function isJsonText(item: string): boolean {
     }
 }
 
+const strictDialect: SqlDialect = {
+    placeholder: (index) => `$${index + 1}`,
+    quoteIdentifier: (name) => `"${name.replaceAll('"', '""')}"`,
+    like: (field, pattern) => `${field}::text LIKE ${pattern()}`,
+    ilike: (field, pattern) => `${field}::text ILIKE ${pattern()}`,
+    containsAny: (field, items, column: any, bind) => {
+        // all items of a native array have one type, 5 and '5' are the same there (pg returns bigint as text)
+        const json = items.flatMap((item) => column._isPgArray && /^-?(0|[1-9]\d*)(\.\d+)?$/.test(item) ? [`${item}`, `"${item}"`] : JSON.stringify(item));
+        // no cast of a text column: one value which is not JSON would break the whole query
+        return !column._isPgArray && TEXT_UNDERLINE_TYPES.includes(column._underlineType)
+            ? `${field} ~ ${bind(`(^|[[,])\\s*(${json.map((item) => item.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|')})\\s*([],]|$)`)}`
+            : `${column._isPgArray ? `to_jsonb(${field})` : `${field}::jsonb`} @> ANY (${bind(json)}::jsonb[])`;
+    },
+};
+
 class PostgresConnector extends AdminForthBaseConnector implements IAdminForthDataSourceConnector {
+    supportsStrictFilters = true;
 
     // connector builds WHERE clause from pkValues, so resources with composite primary key are supported 
     supportsCompositePrimaryKey = true;
@@ -445,6 +462,10 @@ class PostgresConnector extends AdminForthBaseConnector implements IAdminForthDa
         paramsCount: number,
         values: any[],
     } {
+        if (this.strictFilters) {
+            const { sql, params } = this.compileSqlFilter(filters, resource, strictDialect);
+            return { sql: `WHERE ${sql}`, paramsCount: params.length + 1, values: params };
+        }
         let where = filters.subFilters.length ? `WHERE ${this.getFilterString(resource, filters)}` : '';
         const filterValues = filters.subFilters.length ? this.getFilterParams(filters) : [];
         // one pass: a replace per value rescans the whole SQL, quadratic for a large IN list
