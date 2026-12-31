@@ -115,6 +115,22 @@ class PostgresConnector extends AdminForthBaseConnector implements IAdminForthDa
         [AdminForthSortDirections.desc]: 'DESC',
     };
 
+    // Quoted names of the configured tables, filled in discoverFields. The configured name may have a schema: 'billing.invoices'
+    private quotedTables: Record<string, string> = {};
+
+    private quoteTable(table: string): string {
+        return this.quotedTables[table] ?? `"${table}"`;
+    }
+
+    private async findQuotedTable(table: string): Promise<string | undefined> {
+        for (const name of [`"${table}"`, `"${table.replace('.', '"."')}"`]) {
+            const { rows } = await this.client.query('SELECT to_regclass($1) AS found', [name]);
+            if (rows[0].found) {
+                return name;
+            }
+        }
+    }
+
     async getAllTables(): Promise<Array<string>> {
         const res = await this.client.query(`
             SELECT table_name
@@ -130,7 +146,7 @@ class PostgresConnector extends AdminForthBaseConnector implements IAdminForthDa
             FROM information_schema.columns
             WHERE table_name = $1 AND table_schema = 'public';
         `, [tableName]);
-        const sampleRowRes = await this.client.query(`SELECT * FROM ${tableName} ORDER BY ctid DESC LIMIT 1`);
+        const sampleRowRes = await this.client.query(`SELECT * FROM "${tableName}" ORDER BY ctid DESC LIMIT 1`);
         const sampleRow = sampleRowRes.rows[0] ?? {};
         return res.rows.map((row: { column_name: string }) => ({ name: row.column_name, sampleValue: sampleRow[row.column_name] }));
       }
@@ -147,24 +163,25 @@ class PostgresConnector extends AdminForthBaseConnector implements IAdminForthDa
         return res.rows.length === 0;
     }
 
-    async checkForeignResourceCascade(resource: AdminForthResource, config: AdminForthConfig, schema = 'public'): Promise<void> {
+    async checkForeignResourceCascade(resource: AdminForthResource, config: AdminForthConfig, schema?: string): Promise<void> {
         const cascadeColumn = resource.columns.find(c => c.foreignResource?.onDelete === 'cascade');
         if (!cascadeColumn) return;
 
         const parentResource = config.resources.find(r => r.resourceId === cascadeColumn.foreignResource!.resourceId);
         if (!parentResource) return;
 
+        const inSchema = (table: string) => schema ? `${schema}.${table}` : table;
         const res = await this.client.query(
             `
             SELECT 1
             FROM pg_constraint
             WHERE contype = 'f'
-                AND confrelid = format('%I.%I', $2::text, $1::text)::regclass
-                AND conrelid = format('%I.%I', $2::text, $3::text)::regclass
+                AND confrelid = to_regclass($1)
+                AND conrelid = to_regclass($2)
                 AND confdeltype = 'c'
             LIMIT 1
                     `,
-            [parentResource.table, schema, resource.table ]
+            [await this.findQuotedTable(inSchema(parentResource.table)), await this.findQuotedTable(inSchema(resource.table))]
         );
 
         const hasCascadeOnTable = res.rowCount > 0;
@@ -179,10 +196,25 @@ class PostgresConnector extends AdminForthBaseConnector implements IAdminForthDa
         await this.checkForeignResourceCascade(resource, config);
 
         const tableName = resource.table;
+        const quotedTable = await this.findQuotedTable(tableName);
+        if (quotedTable) {
+            this.quotedTables[tableName] = quotedTable;
+        } else {
+            afLogger.warn(`Table "${tableName}" is not in the search_path of Postgres. If it is in another schema, set table: 'schema.${tableName}'`);
+        }
         const stmt = await this.client.query(`
         SELECT
             a.attname AS name,
-            pg_catalog.format_type(a.atttypid, a.atttypmod) AS type,
+            (
+                WITH RECURSIVE base AS (
+                    SELECT a.atttypid AS oid, a.atttypmod AS typmod
+                    UNION ALL
+                    SELECT t.typbasetype, t.typtypmod
+                    FROM base JOIN pg_catalog.pg_type t ON t.oid = base.oid WHERE t.typtype = 'd'
+                )
+                SELECT pg_catalog.format_type(t.oid, base.typmod)
+                FROM base JOIN pg_catalog.pg_type t ON t.oid = base.oid WHERE t.typtype <> 'd'
+            ) AS type,
             a.attnotnull AND COALESCE(to_jsonb(a)->>'attidentity', '') = '' AS notnull,
             COALESCE(pg_get_expr(d.adbin, d.adrelid), '') AS dflt_value,
             CASE
@@ -196,12 +228,12 @@ class PostgresConnector extends AdminForthBaseConnector implements IAdminForthDa
         LEFT JOIN pg_catalog.pg_class c ON a.attrelid = c.oid
         LEFT JOIN pg_catalog.pg_namespace n ON c.relnamespace = n.oid
         WHERE
-            c.relname = $1
+            CASE WHEN $2::text IS NULL THEN c.relname = $1 ELSE c.oid = to_regclass($2) END
             AND a.attnum > 0
             AND NOT a.attisdropped
         ORDER BY
             a.attnum;
-    `, [tableName]);
+    `, [tableName, quotedTable]);
         const rows = stmt.rows;
         const fieldTypes: Record<string, any> = {};
 
@@ -220,11 +252,11 @@ class PostgresConnector extends AdminForthBaseConnector implements IAdminForthDa
                 field.type = AdminForthDataTypes.STRING;
                 field._underlineType = 'int';
 
-            } else if (normalizedBaseType.includes('float') || normalizedBaseType.includes('double')) {
+            } else if (!isPgArray && normalizedBaseType == 'double precision') {
                 field.type = AdminForthDataTypes.FLOAT;
                 field._underlineType = 'float';
 
-            } else if (normalizedBaseType.includes('bool')) {
+            } else if (!isPgArray && normalizedBaseType == 'boolean') {
                 field.type = AdminForthDataTypes.BOOLEAN;
                 field._underlineType = 'bool';
 
@@ -260,7 +292,7 @@ class PostgresConnector extends AdminForthBaseConnector implements IAdminForthDa
             } else if (normalizedBaseType == 'date') {
                 field.type = AdminForthDataTypes.DATE;
                 field._underlineType = 'timestamp';
-            } else if (normalizedBaseType.includes('date') || normalizedBaseType.includes('time')) {
+            } else if (!isPgArray && /^time(stamp)?\b/.test(normalizedBaseType)) {
                 field.type = /^time\b/.test(normalizedBaseType) ? AdminForthDataTypes.TIME : AdminForthDataTypes.DATETIME;
                 field._underlineType = 'timestamp';
             } else if (normalizedBaseType == 'json' || normalizedBaseType == 'jsonb') {
@@ -272,6 +304,10 @@ class PostgresConnector extends AdminForthBaseConnector implements IAdminForthDa
             field._baseTypeDebug = baseType;
             if (isPgArray) {
                 field._isPgArray = true;
+                // the type is the one of an item, the value of the column is a list
+                if (![AdminForthDataTypes.STRING, AdminForthDataTypes.TEXT, AdminForthDataTypes.JSON].includes(field.type)) {
+                    field.type = 'unknown';
+                }
             }
             field.primaryKey = row.pk == 1;
             field.default = row.dflt_value;
@@ -392,6 +428,20 @@ class PostgresConnector extends AdminForthBaseConnector implements IAdminForthDa
                 return `"${field}" ${operator}`;
             } else if (filter.operator == AdminForthFilterOperators.IN || filter.operator == AdminForthFilterOperators.NIN) {
                 placeholder = `(${filter.value.map(() => placeholder).join(', ')})`;
+            }
+
+            if (filter.operator == AdminForthFilterOperators.EQ || filter.operator == AdminForthFilterOperators.NE) {
+                const { value } = filter as IAdminForthSingleFilter;
+                // one value on a list column: the list contains it. A whole list comes as an array, or as '[...]' for a json column
+                let contains = '';
+                if (fieldData._isPgArray && value !== null && !Array.isArray(value)) {
+                    contains = `${placeholder} = ANY("${field}")`;
+                } else if (fieldData.isArray?.enabled && fieldData._underlineType?.startsWith('json') && value !== null && !value.startsWith('[')) {
+                    contains = `"${field}"::jsonb @> ${placeholder}::jsonb`;
+                }
+                if (contains) {
+                    return filter.operator == AdminForthFilterOperators.EQ ? contains : `(${contains}) IS NOT TRUE`;
+                }
             }
 
             if ((fieldData._isPgArray || !TEXT_UNDERLINE_TYPES.includes(fieldData._underlineType)) &&
@@ -523,7 +573,7 @@ class PostgresConnector extends AdminForthBaseConnector implements IAdminForthDa
         }
 
         const { sql: where, values: filterValues } = this.whereClauseAndValues(resource, filters);
-        let query = `SELECT ${selectParts.join(', ')} FROM "${tableName}" ${where}`;
+        let query = `SELECT ${selectParts.join(', ')} FROM ${this.quoteTable(tableName)} ${where}`;
 
         if (groupExprs.length) {
             query += ` GROUP BY ${groupExprs.join(', ')} ORDER BY ${groupExprs.join(', ')} ASC`;
@@ -554,7 +604,7 @@ class PostgresConnector extends AdminForthBaseConnector implements IAdminForthDa
         const limitOffset = `LIMIT $${paramsCount} OFFSET $${paramsCount + 1}`;
         const d = [...filterValues, limit, offset];
         const orderBy = sort.length ? `ORDER BY ${sort.map((s: any) => `"${s.field}" ${this.SortDirectionsMap[s.direction as keyof typeof this.SortDirectionsMap]}`).join(', ')}` : '';
-        const selectQuery = `SELECT ${selectedColumns} FROM "${tableName}" ${where} ${orderBy} ${limitOffset}`;
+        const selectQuery = `SELECT ${selectedColumns} FROM ${this.quoteTable(tableName)} ${where} ${orderBy} ${limitOffset}`;
         dbLogger.trace(`🪲📜 PG Q: ${selectQuery}, params: ${JSON.stringify(d)}`);
         const stmt = await this.client.query(selectQuery, d);
         const rows = stmt.rows as QueryRow[];
@@ -580,7 +630,7 @@ class PostgresConnector extends AdminForthBaseConnector implements IAdminForthDa
             normalizedFilters = filterValidation.normalizedFilters as IAdminForthAndOrFilter;
         }
         const { sql: where, values: filterValues } = this.whereClauseAndValues(resource, normalizedFilters);
-        const q = `SELECT COUNT(*) FROM "${tableName}" ${where}`;
+        const q = `SELECT COUNT(*) FROM ${this.quoteTable(tableName)} ${where}`;
         dbLogger.trace(`🪲📜 PG Q: ${q}, values: ${JSON.stringify(filterValues)}`);
         const stmt = await this.client.query(q, filterValues);
         return +stmt.rows[0].count;
@@ -590,7 +640,7 @@ class PostgresConnector extends AdminForthBaseConnector implements IAdminForthDa
         const tableName = resource.table;
         const result: Record<string, { min: any; max: any }> = {};
         await Promise.all(columns.map(async (col: { name: string }) => {
-            const q = `SELECT MIN("${col.name}") as min, MAX("${col.name}") as max FROM "${tableName}"`;
+            const q = `SELECT MIN("${col.name}") as min, MAX("${col.name}") as max FROM ${this.quoteTable(tableName)}`;
             dbLogger.trace(`🪲📜 PG Q: ${q}`);
             const stmt = await this.client.query(q);
             const { min, max } = stmt.rows[0];
@@ -600,6 +650,12 @@ class PostgresConnector extends AdminForthBaseConnector implements IAdminForthDa
         }))
         return result;
     } 
+
+    // a list field that the user has emptied in the form comes as an empty text
+    private emptyListAsNull(resource: AdminForthResource, colName: string, value: any) {
+        const column = resource.dataSourceColumns.find((col: AdminForthResourceColumn) => col.name === colName) as any;
+        return value === '' && column?._isPgArray ? null : value;
+    }
 
     async createRecordOriginalValues({ resource, record }: { resource: AdminForthResource; record: Record<string, any> }): Promise<string> {
         const tableName = resource.table;
@@ -612,13 +668,13 @@ class PostgresConnector extends AdminForthBaseConnector implements IAdminForthDa
         }
 
         const placeholders = columns.map((_, i) => `$${i + 1}`).join(', ');
-        const values = columns.map((colName) => record[colName]);
+        const values = columns.map((colName) => this.emptyListAsNull(resource, colName, record[colName]));
         for (let i = 0; i < columns.length; i++) {
             columns[i] = `"${columns[i]}"`;
         }
         const primaryKeys = this.getPrimaryKeys(resource);
         const returning = primaryKeys.map((pk) => `"${pk}"`).join(', ');
-        const q = `INSERT INTO "${tableName}" (${columns.join(', ')}) VALUES (${placeholders}) RETURNING ${returning}`;
+        const q = `INSERT INTO ${this.quoteTable(tableName)} ${columns.length ? `(${columns.join(', ')}) VALUES (${placeholders})` : 'DEFAULT VALUES'} RETURNING ${returning}`;
         dbLogger.trace(`🪲📜 PG Q: ${q}, values: ${JSON.stringify(values)}`);
         const ret = await this.client.query(q, values);
         // for composite primary key base connector builds record id from all returned key columns itself
@@ -627,12 +683,12 @@ class PostgresConnector extends AdminForthBaseConnector implements IAdminForthDa
 
     async updateRecordOriginalValues({ resource, recordId, newValues, pkValues }: { resource: AdminForthResource; recordId: any; newValues: Record<string, any>; pkValues?: Record<string, any> }) {
         const pkEntries = this.pkEntries(resource, recordId, pkValues);
-        const values = [...Object.values(newValues), ...pkEntries.map(([, value]) => value)];
+        const values = [...Object.entries(newValues).map(([colName, value]) => this.emptyListAsNull(resource, colName, value)), ...pkEntries.map(([, value]) => value)];
         const columnsWithPlaceholders = Object.keys(newValues).map((col, i) => `"${col}" = $${i + 1}`).join(', ');
         const whereClause = pkEntries
             .map(([col], i) => `"${col}" = $${Object.keys(newValues).length + i + 1}`)
             .join(' AND ');
-        const q = `UPDATE "${resource.table}" SET ${columnsWithPlaceholders} WHERE ${whereClause}`;
+        const q = `UPDATE ${this.quoteTable(resource.table)} SET ${columnsWithPlaceholders} WHERE ${whereClause}`;
         dbLogger.trace(`🪲📜 PG Q: ${q}, values: ${JSON.stringify(values)}`);
         await this.client.query(q, values);
     }
@@ -641,7 +697,7 @@ class PostgresConnector extends AdminForthBaseConnector implements IAdminForthDa
         const pkEntries = this.pkEntries(resource, recordId, pkValues);
         const whereClause = pkEntries.map(([col], i) => `"${col}" = $${i + 1}`).join(' AND ');
         const values = pkEntries.map(([, value]) => value);
-        const q = `DELETE FROM "${resource.table}" WHERE ${whereClause}`;
+        const q = `DELETE FROM ${this.quoteTable(resource.table)} WHERE ${whereClause}`;
         dbLogger.trace(`🪲📜 PG Q: ${q}, values: ${JSON.stringify(values)}`);
         const res = await this.client.query(q, values);
         return res.rowCount > 0;
@@ -659,7 +715,7 @@ class PostgresConnector extends AdminForthBaseConnector implements IAdminForthDa
             values.push(...pkEntries.map(([, value]) => value));
             return `(${condition})`;
         }).join(' OR ');
-        const query = `DELETE FROM "${resource.table}" WHERE ${whereClause}`;
+        const query = `DELETE FROM ${this.quoteTable(resource.table)} WHERE ${whereClause}`;
         dbLogger.trace(`🪲📜 PG Q: ${query}, values: ${JSON.stringify(values)}`);
         const res = await this.client.query(query, values);
         return res.rowCount ?? 0;
